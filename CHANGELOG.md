@@ -2,6 +2,17 @@
 
 All notable changes to the weekly-515-reporting plugin.
 
+## 0.15.0
+- **`email-summary` now reads every message in the window, and treats Zoom AI Companion
+  meeting-summary emails as a primary source instead of skippable automated mail.** Found this
+  week when a real accomplishment (prep work for the Deal Management App go-live with
+  International Sales) was missing from the draft 515 — the relevant Zoom recap email was never
+  read because the skill sampled a subset of received mail and treated automated-looking mail as
+  noise to skip. Step 2 now requires paginating through the full result set for both received and
+  sent mail (no stopping at a first page/sample), calls out Zoom AI Companion summaries by name as
+  high-value and never to be skipped, and Step 4 now requires the header note to state message
+  counts and confirm full coverage rather than a sampled one.
+
 ## 0.14.0
 - **Fixed two real violations of the "never touch `credentials.md`" policy, found in this
   plugin's own v0.13.0 work.** The new "source availability" check (`shared/work-week.md` §2c)
