@@ -10,6 +10,8 @@ What it does:
   2. Computes the Mon-Fri work week (or takes --start/--end).
   3. Runs GitHub search across all repos the token can see, in five buckets: commits authored,
      PRs opened, PRs merged, PRs reviewed, issues opened/closed.
+     Commit search only indexes DEFAULT branches, so a second pass walks the branches the user
+     pushed to in the window (PushEvents + recently pushed repos) and adds those commits.
   4. For reviewed PRs, pulls the actual review bodies and keeps only reviews the user submitted
      inside the window -- `reviewed-by:` alone can't tell you when or what.
   5. Writes a lean JSON artifact the git-summary skill reads to write git-summary.md.
@@ -96,6 +98,122 @@ class GitHub(c.HttpClient):
     def pull_reviews(self, owner, repo, number):
         return self.request("/repos/%s/%s/pulls/%d/reviews" % (owner, repo, number),
                             params={"per_page": 100})
+
+    def list_pages(self, path, params=None, max_pages=10):
+        """Paginate a plain list endpoint (not search) by page number."""
+        out = []
+        for page in range(1, max_pages + 1):
+            p = {"per_page": 100, "page": page}
+            p.update(params or {})
+            batch = self.request(path, params=p)
+            if not isinstance(batch, list) or not batch:
+                break
+            out.extend(batch)
+            if len(batch) < 100:
+                break
+        return out
+
+
+# Bounds for the branch pass, so a repo with hundreds of stale branches can't run away with the
+# rate limit. Exceeding either is reported in the output rather than silently truncated.
+BRANCH_SCAN_REPO_CAP = 25
+BRANCH_SCAN_BRANCH_CAP = 40
+EVENT_RETENTION_DAYS = 85   # GitHub documents 90; keep a margin
+
+
+def branch_commits(gh, login, me, start, end, start_iso, end_iso):
+    """Find the user's commits on NON-default branches.
+
+    GitHub's /search/commits only indexes each repo's default branch, so work pushed to `dev`,
+    feature branches, etc. is invisible to it. This pass:
+      1. collects (repo, branch) pairs from the user's PushEvents in the window -- the normal path;
+      2. only when the window predates GitHub's event history, falls back to every repo pushed
+         since the window start and enumerates its branches (capped, slow);
+      3. lists commits per branch with author= + since/until, keeping those authored in-window.
+    Returns (commits, notes). Read-only.
+    """
+    notes = []
+    since = "%sT00:00:00Z" % (start - datetime.timedelta(days=1)).isoformat()
+    until = "%sT00:00:00Z" % (end + datetime.timedelta(days=2)).isoformat()
+
+    hinted = {}   # repo full_name -> set(branches)
+    try:
+        events = gh.list_pages("/users/%s/events" % login, max_pages=3)
+    except c.ApiError as e:
+        events = []
+        notes.append("PushEvent lookup failed (%s); fell back to repo branch enumeration." % str(e).split("\n")[0])
+    for ev in events:
+        if ev.get("type") != "PushEvent" or not c.in_window(ev.get("created_at"), start_iso, end_iso):
+            continue
+        ref = (ev.get("payload") or {}).get("ref") or ""
+        repo = (ev.get("repo") or {}).get("name")
+        if repo and ref.startswith("refs/heads/"):
+            hinted.setdefault(repo, set()).add(ref[len("refs/heads/"):])
+
+    # The user's own PushEvents name exactly the repo+branch pairs they pushed, which is cheap and
+    # precise. GitHub keeps ~90 days (max 300) of events, so only fall back to enumerating every
+    # recently pushed repo -- including whole orgs, where other teams' pushes make it slow -- when
+    # the window is older than that or the event lookup failed.
+    events_cover = (not notes and len(events) < 300
+                    and (datetime.date.today() - start).days <= EVENT_RETENTION_DAYS)
+    candidates = {}  # repo full_name -> default branch (None = unknown, looked up below)
+    if not events_cover:
+        notes.append("Window is outside GitHub's ~%d-day event history (or events failed), so every "
+                     "repo pushed since the window start was scanned. This is slower and capped."
+                     % EVENT_RETENTION_DAYS)
+        try:
+            for r in gh.list_pages("/user/repos", {"sort": "pushed", "direction": "desc",
+                                                   "affiliation": "owner,collaborator,organization_member"},
+                                   max_pages=5):
+                if (r.get("pushed_at") or "")[:10] < start_iso:
+                    break  # sorted by pushed desc: everything after this is older
+                candidates[r["full_name"]] = r.get("default_branch")
+        except c.ApiError as e:
+            notes.append("Repo listing failed (%s); only PushEvent branches were checked." % str(e).split("\n")[0])
+    for repo in hinted:
+        if candidates.get(repo) is None:
+            try:
+                candidates[repo] = gh.request("/repos/%s" % repo).get("default_branch")
+            except c.ApiError:
+                candidates[repo] = None
+
+    repos = list(candidates)
+    if len(repos) > BRANCH_SCAN_REPO_CAP:
+        notes.append("Branch scan limited to the %d most recently pushed of %d repos."
+                     % (BRANCH_SCAN_REPO_CAP, len(repos)))
+        repos = repos[:BRANCH_SCAN_REPO_CAP]
+
+    found = []
+    for full in repos:
+        owner, name = full.split("/", 1)
+        default = candidates[full]
+        branches = set(hinted.get(full) or ())
+        if not branches:
+            try:
+                listed = [b.get("name") for b in gh.list_pages("/repos/%s/branches" % full, max_pages=2)]
+            except c.ApiError as e:
+                notes.append("Couldn't list branches for %s (%s)." % (full, str(e).split("\n")[0]))
+                continue
+            if len(listed) > BRANCH_SCAN_BRANCH_CAP:
+                notes.append("%s: checked %d of %d branches." % (full, BRANCH_SCAN_BRANCH_CAP, len(listed)))
+                listed = listed[:BRANCH_SCAN_BRANCH_CAP]
+            branches = set(listed)
+        branches.discard(default)  # the search already covered the default branch
+        for br in sorted(branches):
+            try:
+                items = gh.list_pages("/repos/%s/commits" % full,
+                                      {"sha": br, "author": login, "since": since, "until": until},
+                                      max_pages=3)
+            except c.ApiError as e:
+                notes.append("Couldn't read commits on %s@%s (%s)." % (full, br, str(e).split("\n")[0]))
+                continue
+            for it in items:
+                it = dict(it)
+                it["repository"] = {"full_name": full}
+                cm = shape_commit(it)
+                cm["branch"] = br
+                found.append(cm)
+    return found, notes
 
 
 def repo_from_url(url):
@@ -285,6 +403,21 @@ def main(argv=None):
                or not cm["author_is_github_account"]]
     commits = [cm for cm in commits if c.in_window(cm["authored_at"], start_iso, end_iso)]
 
+    # Search only sees default branches; add commits from the other branches the user pushed to.
+    c.note("scanning non-default branches...")
+    extra, branch_notes = branch_commits(gh, login, me, start, end, start_iso, end_iso)
+    seen_shas = set(cm["sha"] for cm in commits)
+    added = 0
+    for cm in extra:
+        if cm["sha"] in seen_shas or not c.in_window(cm["authored_at"], start_iso, end_iso):
+            continue
+        seen_shas.add(cm["sha"])
+        commits.append(cm)
+        added += 1
+    c.note("  %d commit(s) found only on non-default branches" % added)
+    for n in branch_notes:
+        c.note("  NOTE: %s" % n)
+
     payload = {
         "generated": datetime.datetime.now().isoformat(timespec="seconds"),
         "host": host,
@@ -305,7 +438,10 @@ def main(argv=None):
         "issues_opened": issues_opened,
         "issues_closed": issues_closed,
         "notes": ([] if not capped else
-                  ["Review detail skipped for %d PRs beyond the %d-PR cap." % (capped, REVIEW_DETAIL_CAP)]),
+                  ["Review detail skipped for %d PRs beyond the %d-PR cap." % (capped, REVIEW_DETAIL_CAP)])
+                 + ["Commits include non-default branches (search covers only default branches; "
+                    "a branch pass adds the rest). Commits with a `branch` field came from that pass."]
+                 + branch_notes,
     }
 
     out_path = c.output_path(args.out, config_path, config, folder, "github-activity.json")
@@ -327,7 +463,8 @@ def main(argv=None):
     if commits:
         print("\nCommits:")
         for cm in commits:
-            print("  %s %s  %s" % (cm["repo"], cm["sha"], cm["subject"]))
+            where = cm["repo"] + ("@" + cm["branch"] if cm.get("branch") else "")
+            print("  %s %s  %s" % (where, cm["sha"], cm["subject"]))
     return 0
 
 

@@ -2,6 +2,17 @@
 
 All notable changes to the weekly-515-reporting plugin.
 
+## 0.16.0
+- **`github_fetch.py` now finds commits on non-default branches.** GitHub's `/search/commits`
+  only indexes each repo's default branch, so work pushed to `dev` or a feature branch reported as
+  zero commits. Found when four pushed `pbsd-edc@dev` commits for the week of 12/21/2026 came back
+  as 0, and the week before had been misread as "unpushed." A new branch pass reads the user's own
+  PushEvents for the repo and branch pairs they pushed in the window. It lists those branches'
+  commits (`author=` + `since`/`until`), dedupes by SHA against the search results, and tags each
+  added commit with `branch`. Weeks older than GitHub's ~90-day event history fall back to a
+  capped scan of recently pushed repos' branches, and a note says so. That path is slow in large
+  orgs, since other teams' pushes count. `git-summary`'s SKILL.md documents the new field.
+
 ## 0.15.0
 - **`email-summary` now reads every message in the window, and treats Zoom AI Companion
   meeting-summary emails as a primary source instead of skippable automated mail.** Found this

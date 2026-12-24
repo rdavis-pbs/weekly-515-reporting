@@ -73,7 +73,12 @@ Read `<FRIDAY>/github-activity.json`. Its shape:
 - `counts` — per-bucket totals, handy for a one-line "volume" statement.
 - `commits[]` — `repo`, `sha`, `subject`, `message`, `authored_at`, `url`. Already filtered to
   commits the user authored inside the window (commit search otherwise returns co-authored and
-  pushed-by-others commits too).
+  pushed-by-others commits too). Covers **all branches**: GitHub's commit search only indexes
+  each repo's default branch, so the script adds a second pass over the branches the user pushed
+  to in the window (from their PushEvents). Commits from that pass carry a `branch` field. Name
+  the branch in the summary, e.g. `repo@dev`. For a week older than GitHub's ~90-day event
+  history, the script falls back to a slower, capped scan of recently pushed repos and says so in
+  `notes[]`. Relay that note.
 - `prs_opened[]`, `prs_merged[]` — PRs the user authored, created or merged in the window.
 - `prs_reviewed[]` — PRs where the user submitted a review **inside the window**, each carrying
   `my_reviews[]` with `at`, `state` (`APPROVED` / `CHANGES_REQUESTED` / `COMMENTED`), and `body`.
