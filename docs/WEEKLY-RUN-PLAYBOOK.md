@@ -25,6 +25,14 @@ compute in step 1.
 > bridges those two the same way as Slack and personal notes: run them from Cowork/Claude Desktop
 > separately, then paste the result into `email-summary.md`/`calendar-summary.md`. See the
 > deviations table and Run order below.
+>
+> **Update, 2026-11-13: this does not apply when the run happens from the Claude desktop app's
+> Code tab.** That surface is distinct from the standalone VS Code extension — it carries the M365
+> connector (`outlook_calendar_search`/`outlook_email_search` loaded and working, confirmed live
+> this date) even though it's still "Claude Code." When running from the desktop app's Code tab,
+> call those tools directly for `email-summary`/`calendar-summary` instead of writing paste stubs.
+> The paste-bridge behavior above is confirmed to still apply to the plain VS Code extension
+> specifically — re-check per-surface if this ever seems to drift.
 
 ---
 
